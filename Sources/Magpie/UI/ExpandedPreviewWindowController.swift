@@ -639,31 +639,36 @@ private struct ExpandedMain: View {
 
     @ViewBuilder
     private var content: some View {
-        switch clip.preview {
-        case .text(let body):
-            if jsonFormatted, let root = JSONFormatter.parse(body) {
-                JSONTreeHero(root: root)
-            } else {
-                TextHero(source: body)
+        if clip.isGroup {
+            FavoriteGroupPreview(clip: clip)
+        } else {
+            switch clip.preview {
+            case .text(let body):
+                if jsonFormatted, let root = JSONFormatter.parse(body) {
+                    JSONTreeHero(root: root)
+                } else {
+                    TextHero(source: body)
+                }
+            case .code(let body, let lang):
+                if jsonFormatted, let root = JSONFormatter.parse(body) {
+                    JSONTreeHero(root: root)
+                } else {
+                    CodeHero(source: body, lang: lang, wrapLines: codeWrapLines)
+                }
+            case .url(let url, let host):
+                URLHero(url: url, host: host)
+            case .image(let path, _, _, _):
+                ImageHero(path: path, magnification: $imageMagnification)
+            case .file(let path, let kind, let kb):
+                FileHero(path: path, kind: kind, sizeKB: kb)
+            case .folder(let path, let items):
+                FolderHero(path: path, items: items)
+            case .unsupported:
+                UnsupportedHero()
             }
-        case .code(let body, let lang):
-            if jsonFormatted, let root = JSONFormatter.parse(body) {
-                JSONTreeHero(root: root)
-            } else {
-                CodeHero(source: body, lang: lang, wrapLines: codeWrapLines)
-            }
-        case .url(let url, let host):
-            URLHero(url: url, host: host)
-        case .image(let path, _, _, _):
-            ImageHero(path: path, magnification: $imageMagnification)
-        case .file(let path, let kind, let kb):
-            FileHero(path: path, kind: kind, sizeKB: kb)
-        case .folder(let path, let items):
-            FolderHero(path: path, items: items)
-        case .unsupported:
-            UnsupportedHero()
         }
     }
+
 }
 
 // MARK: - JSON formatter

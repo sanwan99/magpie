@@ -44,9 +44,6 @@ struct FilterRail: View {
                 ))
             }
 
-            Spacer(minLength: 0)
-
-            // Pinned-only toggle on the right edge.
             Toggle(isOn: $viewModel.pinnedOnly) {
                 HStack(spacing: 4) {
                     Image(systemName: "pin.fill")
@@ -56,6 +53,8 @@ struct FilterRail: View {
                 }
             }
             .toggleStyle(PinnedToggleStyle(isSplat: settings.flavor == .splat, colorScheme: colorScheme))
+
+            Spacer(minLength: 0)
         }
     }
 }

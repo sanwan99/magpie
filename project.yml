@@ -48,6 +48,10 @@ targets:
         NSAppleEventsUsageDescription: Magpie 需要权限模拟 ⌘V 完成粘贴。
         NSMainNibFile: ""
         NSPrincipalClass: NSApplication
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.sanwan.magpie.pinned-clip
+            UTTypeConformsTo:
+              - public.data
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.sanwan.magpie

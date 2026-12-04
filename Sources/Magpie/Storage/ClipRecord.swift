@@ -13,6 +13,8 @@ struct ClipRecord: Codable, FetchableRecord, MutablePersistableRecord, Equatable
     var note: String          // User note for pinned clips; empty when unused
     var title: String?
     var payload: Data         // JSON-encoded payload struct
+    var favoriteOrder: Int64? = nil
+    var groupParts: Data? = nil
 
     static let databaseTableName = "clips"
 
@@ -26,9 +28,27 @@ struct ClipRecord: Codable, FetchableRecord, MutablePersistableRecord, Equatable
         case note
         case title
         case payload
+        case favoriteOrder = "favorite_order"
+        case groupParts = "group_parts"
     }
 
     var createdAtDate: Date {
         Date(timeIntervalSince1970: createdAt)
+    }
+}
+
+/// 组合持有成员快照，原历史被清理后仍可恢复正文和备注。
+struct ClipGroupPart: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    var original: ClipRecord
+
+    var body: String {
+        switch original.type {
+        case ClipType.text.rawValue:
+            return (try? JSONDecoder().decode(TextPayload.self, from: original.payload))?.body ?? ""
+        case ClipType.code.rawValue:
+            return (try? JSONDecoder().decode(CodePayload.self, from: original.payload))?.body ?? ""
+        default: return ""
+        }
     }
 }

@@ -39,6 +39,10 @@ final class Database: @unchecked Sendable {
         }
     }
 
+    static func openForTests(at url: URL) throws -> Database {
+        try Database(dbQueue: DatabaseQueue(path: url.path))
+    }
+
     private static func databaseURL() -> URL {
         let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory,
@@ -98,6 +102,11 @@ final class Database: @unchecked Sendable {
         // while UI still exposes editing only for pinned clips.
         migrator.registerMigration("v3_clip_notes") { db in
             try db.execute(sql: "ALTER TABLE clips ADD COLUMN note TEXT NOT NULL DEFAULT '';")
+        }
+        migrator.registerMigration("v4_favorite_groups") { db in
+            try db.execute(sql: "ALTER TABLE clips ADD COLUMN favorite_order INTEGER;")
+            try db.execute(sql: "ALTER TABLE clips ADD COLUMN group_parts BLOB;")
+            try db.execute(sql: "CREATE INDEX idx_clips_favorite_order ON clips(pinned, favorite_order);")
         }
         try migrator.migrate(queue)
     }

@@ -95,7 +95,7 @@ final class NativeScreenshotSession: ScreenshotSessionRunning {
         let targets = capturedWindows.filter { $0.windowLayer == 0 && $0.frame.width > 40 && $0.frame.height > 40 }
             .sorted { (order[$0.windowID] ?? Int.max) < (order[$1.windowID] ?? Int.max) }
         for (screen, image) in frames {
-            let window = ScreenshotOverlayWindow(contentRect: screen.frame, styleMask: [.borderless],
+            let window = ScreenshotOverlayWindow(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                                  backing: .buffered, defer: false)
             window.setFrame(screen.frame, display: false)
             window.level = .screenSaver
@@ -139,7 +139,7 @@ final class NativeScreenshotSession: ScreenshotSessionRunning {
         ) { [weak self] _ in
             Task { @MainActor in self?.finish(.success(.cancelled)) }
         }
-        NSApp.activate(ignoringOtherApps: true)
+        // Accept editing keys without deactivating the app being captured or switching its Space.
         for window in windows { window.orderFrontRegardless() }
         let selected = windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? windows[0]
         for window in windows { (window.contentView as? ScreenshotCanvasView)?.isActive = window === selected }

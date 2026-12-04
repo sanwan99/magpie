@@ -68,9 +68,9 @@ enum SyntaxHighlighter {
         var consumed = [Bool](repeating: false, count: nsSource.length)
 
         // 1. 注释（最高优先级）
-        for pattern in commentPatterns {
+        for expression in commentExpressions {
             apply(
-                pattern: pattern,
+                expression: expression,
                 in: nsSource,
                 range: fullRange,
                 consumed: &consumed,
@@ -82,9 +82,9 @@ enum SyntaxHighlighter {
         }
 
         // 2. 字符串
-        for pattern in stringPatterns {
+        for expression in stringExpressions {
             apply(
-                pattern: pattern,
+                expression: expression,
                 in: nsSource,
                 range: fullRange,
                 consumed: &consumed,
@@ -97,7 +97,7 @@ enum SyntaxHighlighter {
 
         // 3. 数字
         apply(
-            pattern: numberPattern,
+            expression: numberExpression,
             in: nsSource,
             range: fullRange,
             consumed: &consumed,
@@ -108,11 +108,9 @@ enum SyntaxHighlighter {
         )
 
         // 4. 关键字
-        let keywords = keywordSet(for: language)
-        if !keywords.isEmpty {
-            let kwPattern = "\\b(" + keywords.joined(separator: "|") + ")\\b"
+        if let expression = keywordExpression(for: language) {
             apply(
-                pattern: kwPattern,
+                expression: expression,
                 in: nsSource,
                 range: fullRange,
                 consumed: &consumed,
@@ -126,7 +124,7 @@ enum SyntaxHighlighter {
 
         // 5. 函数名（标识符 + 紧跟 `(`）
         apply(
-            pattern: functionPattern,
+            expression: functionExpression,
             in: nsSource,
             range: fullRange,
             consumed: &consumed,
@@ -142,44 +140,56 @@ enum SyntaxHighlighter {
 
     // MARK: - Patterns
 
+    // 静态规则只编译一次；NSRegularExpression 不可变，可在不同预览任务间复用。
     /// 行注释 `// ... \n` / `# ... \n` 与块注释 `/* ... */`（非贪婪）。
-    private static let commentPatterns: [String] = [
+    private static let commentExpressions = [
         "//[^\\n]*",
         "#[^\\n]*",
         "/\\*[\\s\\S]*?\\*/"
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     /// 单/双/反引号包裹，含转义字符。HEREDOC 和模板字符串内插不处理。
-    private static let stringPatterns: [String] = [
+    private static let stringExpressions = [
         "\"(?:\\\\.|[^\"\\\\])*\"",
         "'(?:\\\\.|[^'\\\\])*'",
         "`(?:\\\\.|[^`\\\\])*`"
-    ]
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
 
-    private static let numberPattern = "\\b\\d+(?:\\.\\d+)?\\b"
+    private static let numberExpression = try? NSRegularExpression(pattern: "\\b\\d+(?:\\.\\d+)?\\b")
     /// 标识符紧跟左括号 — 简化的"函数调用 / 函数声明"判断。
-    private static let functionPattern = "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\()"
+    private static let functionExpression = try? NSRegularExpression(pattern: "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\()")
 
     // MARK: - Keyword sets
 
-    private static func keywordSet(for language: String?) -> [String] {
+    private static func keywordExpression(for language: String?) -> NSRegularExpression? {
         let lang = (language ?? "").lowercased()
         switch lang {
         case "swift":
-            return swiftKeywords
+            return swiftKeywordExpression
         case "js", "javascript", "ts", "typescript", "tsx", "jsx":
-            return jsKeywords
+            return jsKeywordExpression
         case "py", "python":
-            return pythonKeywords
+            return pythonKeywordExpression
         case "sql":
-            return sqlKeywords
+            return sqlKeywordExpression
         case "sh", "bash", "zsh", "shell":
-            return bashKeywords
+            return bashKeywordExpression
         case "":
-            return commonKeywords
+            return commonKeywordExpression
         default:
-            return commonKeywords
+            return commonKeywordExpression
         }
+    }
+
+    private static let swiftKeywordExpression = compileKeywords(swiftKeywords)
+    private static let jsKeywordExpression = compileKeywords(jsKeywords)
+    private static let pythonKeywordExpression = compileKeywords(pythonKeywords)
+    private static let sqlKeywordExpression = compileKeywords(sqlKeywords)
+    private static let bashKeywordExpression = compileKeywords(bashKeywords)
+    private static let commonKeywordExpression = compileKeywords(commonKeywords)
+
+    private static func compileKeywords(_ keywords: [String]) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: "\\b(" + keywords.joined(separator: "|") + ")\\b")
     }
 
     private static let swiftKeywords = [
@@ -238,7 +248,7 @@ enum SyntaxHighlighter {
 
     /// 跑一条正则 → 给所有匹配段染色。`consumed` 标记位图避免重复染色。
     private static func apply(
-        pattern: String,
+        expression: NSRegularExpression?,
         in source: NSString,
         range: NSRange,
         consumed: inout [Bool],
@@ -249,8 +259,8 @@ enum SyntaxHighlighter {
         bold: Bool = false,
         captureGroup: Int = 0
     ) {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return }
-        let matches = regex.matches(in: source as String, options: [], range: range)
+        guard let expression else { return }
+        let matches = expression.matches(in: source as String, options: [], range: range)
         for match in matches {
             let r = match.range(at: captureGroup)
             guard r.location != NSNotFound, r.length > 0 else { continue }

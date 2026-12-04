@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install a verified Magpie build with a local backup and rollback on launch failure."""
 import argparse
+from contextlib import closing
 from datetime import datetime
 import hashlib
 import json
@@ -10,6 +11,7 @@ import plistlib
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -48,6 +50,28 @@ def stop_installed():
         raise RuntimeError('Magpie did not exit; replacement was not performed.')
 
 
+def backup_database(source, destination):
+    if not source.exists():
+        return False
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as original:
+        with closing(sqlite3.connect(destination)) as saved:
+            original.backup(saved)
+            if saved.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise RuntimeError('Database backup verification failed.')
+    destination.chmod(0o600)
+    return True
+
+
+def restore_database(source, snapshot, backup_dir):
+    # Keep the failed version's database and WAL for recovery before restoring.
+    for suffix in ('', '-wal', '-shm'):
+        path = Path(str(source) + suffix)
+        if path.exists():
+            shutil.move(str(path), str(backup_dir / ('clips.failed.sqlite' + suffix)))
+    if snapshot is not None:
+        shutil.copy2(snapshot, source)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
@@ -77,6 +101,13 @@ def main():
     run('/usr/bin/ditto', str(source), str(staged))
     run('/usr/bin/codesign', '--verify', '--deep', '--strict', '-R', requirement, str(staged))
     stop_installed()
+    database = SUPPORT / 'clips.sqlite'
+    database_snapshot = backup / 'clips.sqlite'
+    try:
+        database_saved = backup_database(database, database_snapshot)
+    except Exception:
+        run('/usr/bin/open', str(TARGET))
+        raise
     previous = backup / 'Magpie.previous'
     shutil.move(str(TARGET), str(previous))
     reset = False
@@ -103,11 +134,13 @@ def main():
         if TARGET.exists():
             shutil.move(str(TARGET), str(backup / 'Magpie.failed'))
         shutil.move(str(previous), str(TARGET))
+        restore_database(database, database_snapshot if database_saved else None, backup)
         run('/usr/bin/open', str(TARGET))
         raise
     report = {
         'installed': str(TARGET), 'pid': running[0][0], 'backup': str(archive),
         'signing_sha1': state['sha1'], 'screen_permission_migrated': reset,
+        'database_backup': str(database_snapshot) if database_saved else None,
         'sha256': hashlib.sha256((TARGET / 'Contents/MacOS/Magpie').read_bytes()).hexdigest(),
         'installed_at': datetime.now().astimezone().isoformat()
     }

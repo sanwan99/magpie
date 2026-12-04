@@ -31,6 +31,7 @@ struct DetailPane: View {
     /// 点击 header 右上 ⌘O 按钮时调用 — 由 PanelController 转发到
     /// ExpandedPreviewWindowController.shared.show(clip:)。
     var onExpand: (() -> Void)? = nil
+    var collection: ClipsViewModel? = nil
 
     private let settings = SettingsStore.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -65,11 +66,24 @@ struct DetailPane: View {
 
             ruleLine
 
-            ScrollView(showsIndicators: false) {
-                DetailBody(clip: clip)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
+            if let collection, clip.pinned {
+                FavoriteCollectionActions(clip: clip, viewModel: collection)
+                ruleLine
+            }
+
+            if clip.isGroup {
+                FavoriteGroupPreview(clip: clip, viewModel: collection, onNoteEditingChanged: onNoteEditingChanged)
+            } else if case .text(let source) = clip.preview {
+                DetailTextPreview(clipID: clip.id, source: source)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(showsIndicators: false) {
+                    DetailBody(clip: clip)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                }
+                .id(clip.id)
             }
 
             ruleLine
@@ -173,8 +187,8 @@ private struct DetailHeader: View {
             VStack(alignment: .leading, spacing: 6) {
                 eyebrow
                 title
-                meta
-                if clip.pinned, !clip.note.isEmpty {
+                if !clip.isGroup { meta }
+                if clip.pinned, !clip.isGroup, !clip.note.isEmpty {
                     noteSummary
                 }
             }
@@ -272,7 +286,7 @@ private struct DetailHeader: View {
                     : settings.language.pick(zh: "固定 (⌘D)", en: "Pin (⌘D)"),
                 action: onTogglePin
             )
-            if clip.pinned {
+            if clip.pinned && !clip.isGroup {
                 ToolButton(
                     systemName: "note.text",
                     tint: clip.note.isEmpty ? nil : MagpieColors.pin(colorScheme),
@@ -342,6 +356,10 @@ private struct DetailHeader: View {
     }
 
     private var eyebrowText: String {
+        if clip.isGroup {
+            let notes = clip.parts.filter { !$0.clip.note.isEmpty }.count
+            return settings.language.pick(zh: "组合 · \(clip.parts.count) 项 · \(notes) 条备注", en: "Group · \(clip.parts.count) parts · \(notes) notes")
+        }
         let typeName = typeDisplayName(clip.type, language: settings.language)
         let extra = eyebrowExtra(language: settings.language)
         if extra.isEmpty { return typeName }
@@ -350,11 +368,11 @@ private struct DetailHeader: View {
 
     private func eyebrowExtra(language: AppLanguage) -> String {
         switch clip.preview {
-        case .text(let body):
-            let chars = body.count
+        case .text:
+            let chars = clip.textCharacterCount
             return language.pick(zh: "\(chars.formattedWithGrouping()) 字符", en: "\(chars.formattedWithGrouping()) chars")
-        case .code(let body, let lang):
-            let lines = body.split(separator: "\n", omittingEmptySubsequences: false).count
+        case .code(_, let lang):
+            let lines = clip.codeLineCount
             let language0 = lang?.uppercased()
             let lineLabel = language.pick(zh: "\(lines) 行", en: "\(lines) lines")
             return [language0, lineLabel].compactMap { $0 }.joined(separator: " · ")
@@ -406,7 +424,7 @@ private struct DetailBody: View {
     }
 }
 
-private struct PinnedNoteEditor: View {
+struct PinnedNoteEditor: View {
     @Binding var note: String
     let onCancel: () -> Void
     let onSave: () -> Void
@@ -461,6 +479,84 @@ private struct PinnedNoteEditor: View {
 }
 
 // MARK: - TEXT
+
+/// TextKit 按可见区域排版，避免 SwiftUI 为滚动内容测量整篇长文本。
+struct DetailTextPreview: NSViewRepresentable {
+    let clipID: String
+    let source: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeNSView(context: Context) -> DetailTextScrollView {
+        DetailTextScrollView()
+    }
+
+    func updateNSView(_ scrollView: DetailTextScrollView, context: Context) {
+        scrollView.update(clipID: clipID, source: source, colorScheme: colorScheme)
+    }
+}
+
+final class DetailTextScrollView: NSScrollView {
+    private let previewTextView = NSTextView(usingTextLayoutManager: true)
+    private var representedClipID: String?
+    private var representedSource: String?
+    private var representedColorScheme: ColorScheme?
+
+    init() {
+        super.init(frame: .zero)
+        drawsBackground = false
+        borderType = .noBorder
+        hasVerticalScroller = false
+        hasHorizontalScroller = false
+        automaticallyAdjustsContentInsets = false
+
+        previewTextView.isEditable = false
+        previewTextView.isSelectable = true
+        previewTextView.isRichText = false
+        previewTextView.drawsBackground = false
+        previewTextView.isHorizontallyResizable = false
+        previewTextView.isVerticallyResizable = true
+        previewTextView.autoresizingMask = [.width]
+        previewTextView.minSize = .zero
+        previewTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                        height: CGFloat.greatestFiniteMagnitude)
+        previewTextView.textContainerInset = NSSize(width: 16, height: 14)
+        previewTextView.textContainer?.widthTracksTextView = true
+        previewTextView.textContainer?.lineFragmentPadding = 0
+        documentView = previewTextView
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(clipID: String, source: String, colorScheme: ColorScheme) {
+        if representedColorScheme != colorScheme {
+            appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+            representedColorScheme = colorScheme
+        }
+
+        let clipChanged = representedClipID != clipID
+        let sourceChanged = representedSource != source
+        guard clipChanged || sourceChanged else { return }
+
+        if sourceChanged {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 4
+            previewTextView.textStorage?.setAttributedString(NSAttributedString(
+                string: source,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13),
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: paragraph,
+                ]
+            ))
+        }
+        representedClipID = clipID
+        representedSource = source
+        // 固定、备注和配色更新保留选区；换条目或正文时才回到顶部。
+        previewTextView.setSelectedRange(NSRange(location: 0, length: 0))
+        contentView.scroll(to: .zero)
+        reflectScrolledClipView(contentView)
+    }
+}
 
 private struct TextPreviewBlock: View {
     let source: String

@@ -21,6 +21,7 @@ struct StripeLayout: View {
                             .onTapGesture {
                                 handleTap(index: index, viewModel: viewModel, state: tapState)
                             }
+                            .modifier(PinnedClipMergeInteraction(clip: clip.card, viewModel: viewModel))
                     }
                 }
                 .padding(.horizontal, 16)

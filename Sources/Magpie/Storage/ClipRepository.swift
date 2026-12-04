@@ -73,12 +73,7 @@ struct ClipRepository: Sendable {
     /// Most recent N clips. v0.1 returns `ClipRecord` (raw row);
     /// the UI layer in step 7 will lift these into typed `Clip` view models.
     func recent(limit: Int = 100) throws -> [ClipRecord] {
-        try database.dbQueue.read { db in
-            try ClipRecord
-                .order(Column("created_at").desc)
-                .limit(limit)
-                .fetchAll(db)
-        }
+        try search(.empty, limit: limit)
     }
 
     /// Total count. Useful for the search-counter UI later.

@@ -13,6 +13,124 @@ final class MagpieTests: XCTestCase {
 }
 
 @MainActor
+final class DetailPreviewTests: XCTestCase {
+    func testNativeTextPreviewKeepsFullUnicodeContentAndSelection() throws {
+        let source = String(repeating: "👩🏽‍💻 中文预览\n", count: 2000)
+        let scroll = DetailTextScrollView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 360, height: 180)
+        scroll.update(clipID: "first", source: source, colorScheme: .light)
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertEqual(text.string, source)
+        XCTAssertNotNil(text.textLayoutManager)
+        XCTAssertFalse(text.isEditable)
+        XCTAssertTrue(text.isSelectable)
+        XCTAssertTrue(text.textContainer?.widthTracksTextView == true)
+        XCTAssertEqual(text.textContainerInset, NSSize(width: 16, height: 14))
+        XCTAssertEqual(text.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont,
+                       NSFont.systemFont(ofSize: 13))
+
+        let selection = NSRange(location: 0, length: ("👩🏽‍💻 中文预览" as NSString).length)
+        text.setSelectedRange(selection)
+        scroll.update(clipID: "first", source: source, colorScheme: .dark)
+        XCTAssertEqual(text.selectedRange(), selection)
+        XCTAssertTrue(scroll.documentView === text)
+        XCTAssertEqual(scroll.appearance?.name, .darkAqua)
+    }
+
+    func testChangingClipOrSourceClearsOldSelection() throws {
+        let scroll = DetailTextScrollView()
+        scroll.update(clipID: "first", source: "same body", colorScheme: .light)
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        text.setSelectedRange(NSRange(location: 0, length: 4))
+        scroll.update(clipID: "second", source: "same body", colorScheme: .light)
+        XCTAssertEqual(text.selectedRange(), NSRange(location: 0, length: 0))
+        text.setSelectedRange(NSRange(location: 0, length: 4))
+        scroll.update(clipID: "second", source: "更新正文", colorScheme: .light)
+        XCTAssertEqual(text.string, "更新正文")
+        XCTAssertEqual(text.selectedRange(), NSRange(location: 0, length: 0))
+        XCTAssertEqual(scroll.contentView.bounds.origin, .zero)
+        scroll.update(clipID: "empty", source: "", colorScheme: .light)
+        XCTAssertTrue(text.string.isEmpty)
+    }
+
+    func testNativePreviewResizesAndScrollsToLastLine() async throws {
+        let scroll = DetailTextScrollView()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        defer { window.close() }
+        let source = String(repeating: "预览正文 Preview text 👩🏽‍💻\n", count: 2000) + "最后一行 END"
+        scroll.update(clipID: "long", source: source, colorScheme: .light)
+        scroll.layoutSubtreeIfNeeded()
+        let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertEqual(text.frame.width, scroll.contentSize.width, accuracy: 1)
+        XCTAssertEqual(text.textContainer?.size.width ?? 0, scroll.contentSize.width - 32, accuracy: 1)
+        text.scrollRangeToVisible(NSRange(location: (source as NSString).length, length: 0))
+        try await Task.sleep(for: .milliseconds(30))
+        let manager = try XCTUnwrap(text.textLayoutManager)
+        manager.textViewportLayoutController.layoutViewport()
+        XCTAssertGreaterThan(scroll.contentView.bounds.origin.y, 0)
+        let range = try XCTUnwrap(manager.textViewportLayoutController.viewportRange)
+        let content = try XCTUnwrap(manager.textContentManager)
+        XCTAssertEqual(content.offset(from: content.documentRange.location, to: range.endLocation),
+                       (source as NSString).length)
+
+        window.setContentSize(NSSize(width: 280, height: 180))
+        scroll.layoutSubtreeIfNeeded()
+        XCTAssertEqual(text.frame.width, scroll.contentSize.width, accuracy: 1)
+        scroll.update(clipID: "short", source: "短文本预览\n\n- 切换条目时更新正文\n- 保留全文选择和复制", colorScheme: .light)
+        scroll.drawsBackground = true
+        scroll.backgroundColor = .white
+        try await Task.sleep(for: .milliseconds(30))
+        scroll.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.contentView.bounds.origin, .zero)
+        let bitmap = try XCTUnwrap(scroll.bitmapImageRepForCachingDisplay(in: scroll.bounds))
+        scroll.cacheDisplay(in: scroll.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: URL(fileURLWithPath: "/private/tmp/magpie-preview-text.png"))
+    }
+
+    func testPreviewStatisticsMatchFullContentIncludingEmptyLines() {
+        for source in ["", "\n", "line\n\n", "中文👩🏽‍💻\r\nnext"] {
+            let text = ClipDisplayItem(id: "text", type: .text, app: nil, createdAt: Date(),
+                                       pinned: false, note: "", title: nil, preview: .text(source))
+            let code = ClipDisplayItem(id: "code", type: .code, app: nil, createdAt: Date(),
+                                       pinned: false, note: "", title: nil,
+                                       preview: .code(body: source, lang: "swift"))
+            XCTAssertEqual(text.textCharacterCount, source.count)
+            XCTAssertEqual(code.codeLineCount,
+                           source.split(separator: "\n", omittingEmptySubsequences: false).count)
+        }
+    }
+
+    func testTextPreviewLayoutBenchmark() {
+        let source = String(repeating: "预览正文 Preview text 👩🏽‍💻\n", count: 2000)
+        let frame = NSRect(x: 0, y: 0, width: 360, height: 180)
+        let oldStart = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<3 {
+            let host = NSHostingView(rootView: ScrollView(showsIndicators: false) {
+                Text(source).font(.system(size: 13)).lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 14)
+            })
+            host.frame = frame
+            host.layoutSubtreeIfNeeded()
+        }
+        let oldTime = ProcessInfo.processInfo.systemUptime - oldStart
+        let newStart = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<3 {
+            let host = NSHostingView(rootView: DetailTextPreview(clipID: "benchmark", source: source))
+            host.frame = frame
+            host.layoutSubtreeIfNeeded()
+        }
+        let newTime = ProcessInfo.processInfo.systemUptime - newStart
+        print("Detail text layout, 3 x 2000 lines: SwiftUI = \(oldTime * 1000) ms; TextKit = \(newTime * 1000) ms")
+    }
+}
+
+@MainActor
 final class ImageThumbnailLoaderTests: XCTestCase {
     func testPrefetchMakesTheFirstPreviewImmediatelyAvailable() async throws {
         let url = try makeImage(width: 512, height: 256)
@@ -625,6 +743,96 @@ final class ClipsViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.focusedIndex, 4)
         viewModel.moveFocus(.down)
         XCTAssertEqual(viewModel.focusedIndex, 5)
+    }
+
+    func testPinnedMergeShortcutPersistsFocusAndCanUndo() async throws {
+        let (repository, viewModel, source, target) = try await makePinnedMergeViewModel()
+        viewModel.focusedIndex = try XCTUnwrap(viewModel.clips.firstIndex(where: { $0.id == source.id }))
+        viewModel.handleMergeShortcut()
+        XCTAssertEqual(viewModel.mergeSourceID, source.id)
+        viewModel.focusedIndex = try XCTUnwrap(viewModel.clips.firstIndex(where: { $0.id == target.id }))
+        viewModel.handleMergeShortcut()
+        XCTAssertTrue(viewModel.isMergingClips)
+        XCTAssertFalse(viewModel.mergePinnedClip(sourceID: source.id, into: target.id))
+        try await waitUntil { viewModel.clips.count == 1 && viewModel.canUndoMerge }
+        XCTAssertNil(viewModel.mergeSourceID)
+        XCTAssertEqual(viewModel.focusedClip?.id, target.id)
+        guard case .text(let merged) = viewModel.focusedClip?.preview else {
+            return XCTFail("Expected merged text")
+        }
+        XCTAssertEqual(merged, "merge target\n\n---\n\nmerge source")
+        XCTAssertEqual(try repository.count(), 2)
+
+        let reloaded = ClipsViewModel(repository: repository)
+        reloaded.pinnedOnly = true
+        try await waitUntil { reloaded.clips.count == 1 }
+        XCTAssertEqual(reloaded.focusedClip?.preview, .text(merged))
+        viewModel.undoLastMerge()
+        try await waitUntil { viewModel.clips.count == 2 && !viewModel.isMergingClips }
+        XCTAssertFalse(viewModel.canUndoMerge)
+        XCTAssertEqual(viewModel.focusedClip?.id, target.id)
+        XCTAssertEqual(viewModel.focusedClip?.preview, .text("merge target"))
+    }
+
+    func testMergeSourceCancelsWhenChosenAgainOrLeavingFavorites() async throws {
+        let (_, viewModel, source, target) = try await makePinnedMergeViewModel()
+        XCTAssertFalse(viewModel.canMergePinnedClip(sourceID: source.id, into: source.id))
+        XCTAssertFalse(viewModel.canMergePinnedClip(sourceID: "missing", into: target.id))
+        viewModel.handleMergeShortcut()
+        XCTAssertNotNil(viewModel.mergeSourceID)
+        viewModel.handleMergeShortcut()
+        XCTAssertNil(viewModel.mergeSourceID)
+        viewModel.handleMergeShortcut()
+        viewModel.pinnedOnly = false
+        XCTAssertNil(viewModel.mergeSourceID)
+        XCTAssertFalse(viewModel.canStartMerge)
+        XCTAssertFalse(viewModel.mergePinnedClip(sourceID: source.id, into: target.id))
+    }
+
+    func testMergeSourceCancelsWhenFilterHidesIt() async throws {
+        let (_, viewModel, _, _) = try await makePinnedMergeViewModel()
+        viewModel.handleMergeShortcut()
+        viewModel.typeFilter = .image
+        try await waitUntil { viewModel.clips.isEmpty }
+        XCTAssertNil(viewModel.mergeSourceID)
+    }
+
+    func testMergeRejectsSourceUnpinnedAfterViewLoaded() async throws {
+        let (repository, viewModel, source, target) = try await makePinnedMergeViewModel()
+        try repository.togglePin(clipId: source.id)
+        XCTAssertTrue(viewModel.mergePinnedClip(sourceID: source.id, into: target.id))
+        try await waitUntil { !viewModel.isMergingClips && viewModel.mergeError != nil }
+        XCTAssertFalse(viewModel.canUndoMerge)
+        let storedTarget = try XCTUnwrap(repository.recent().first(where: { $0.id == target.id }))
+        XCTAssertEqual(storedTarget, target)
+    }
+
+    func testUndoMergeDoesNotOverwriteLaterNoteEdit() async throws {
+        let (repository, viewModel, source, target) = try await makePinnedMergeViewModel()
+        XCTAssertTrue(viewModel.mergePinnedClip(sourceID: source.id, into: target.id))
+        try await waitUntil { viewModel.canUndoMerge }
+        let group = try XCTUnwrap(repository.recent().first(where: { $0.id == target.id }))
+        let parts = try JSONDecoder().decode([ClipGroupPart].self, from: XCTUnwrap(group.groupParts))
+        _ = try repository.updatePinnedPartNote(groupID: target.id, partID: parts[0].id, note: "keep this edit")
+        viewModel.undoLastMerge()
+        try await waitUntil { !viewModel.isMergingClips && viewModel.mergeError != nil }
+        XCTAssertFalse(viewModel.canUndoMerge)
+        let storedTarget = try XCTUnwrap(repository.recent().first(where: { $0.id == target.id }))
+        XCTAssertEqual(storedTarget.note, "keep this edit")
+    }
+
+    private func makePinnedMergeViewModel() async throws -> (ClipRepository, ClipsViewModel, ClipRecord, ClipRecord) {
+        let repository = ClipRepository(database: Database.makeInMemoryForTests())
+        try insertText("merge source", repository: repository)
+        try insertText("merge target", repository: repository)
+        for clip in try repository.recent() { try repository.togglePin(clipId: clip.id) }
+        let records = try repository.recent()
+        let source = try XCTUnwrap(records.first(where: { $0.title == "merge source" }))
+        let target = try XCTUnwrap(records.first(where: { $0.title == "merge target" }))
+        let viewModel = ClipsViewModel(repository: repository)
+        viewModel.pinnedOnly = true
+        try await waitUntil { viewModel.clips.count == 2 }
+        return (repository, viewModel, source, target)
     }
 
     private func insertText(_ body: String, repository: ClipRepository) throws {

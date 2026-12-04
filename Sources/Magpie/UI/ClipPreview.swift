@@ -53,6 +53,10 @@ struct ClipPreview: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(secondaryText)
             Spacer()
+            if clip.groupCount > 1 {
+                Label(settings.language.pick(zh: "\(clip.groupCount) 项", en: "\(clip.groupCount) parts"), systemImage: "square.stack")
+                    .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+            }
             if clip.pinned {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 9))

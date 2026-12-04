@@ -248,6 +248,8 @@ final class PanelController {
     }
 
     func hide(completion: (() -> Void)? = nil) {
+        viewModel.cancelPendingMerge()
+        viewModel.cancelPinnedDrag()
         guard isVisible else {
             // Even if we weren't visible, run any pending after-hide hook so
             // paste flows can't get stranded.
@@ -388,7 +390,26 @@ final class PanelController {
             return event
         }
 
-        let cmd = event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let cmd = modifiers == .command
+
+        if modifiers == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "m" {
+            guard !activeTextInputHasMarkedText else { return event }
+            if !event.isARepeat {
+                viewModel.handleMergeShortcut()
+            }
+            return nil
+        }
+
+        if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "u" {
+            if !event.isARepeat { viewModel.splitFocusedGroup() }
+            return nil
+        }
+        if modifiers == .option, viewModel.pinnedOnly, [125, 126].contains(event.keyCode) {
+            viewModel.moveFocusedFavorite(offset: event.keyCode == 126 ? -1 : 1)
+            return nil
+        }
 
         // Esc — clear-cascade (always wins, even while typing in the search field).
         if event.keyCode == 53 {
@@ -403,6 +424,16 @@ final class PanelController {
         }
 
         if cmd, let chars = event.charactersIgnoringModifiers {
+            // 搜索和备注保留自己的撤销；空搜索没有编辑历史时才撤销合并。
+            if chars == "z",
+               viewModel.canUndoMerge,
+               !viewModel.isMergingClips,
+               viewModel.searchInput.isEmpty,
+               !activeTextInputHasMarkedText,
+               !activeTextInputCanUndo {
+                viewModel.undoLastMerge()
+                return nil
+            }
             // ⌘D toggle pin
             if chars == "d" {
                 viewModel.toggleFocusedPin()
@@ -507,6 +538,20 @@ final class PanelController {
         return false
     }
 
+    private var activeTextInputCanUndo: Bool {
+        for responder in [panel.firstResponder, NSApp.keyWindow?.firstResponder] {
+            if let textView = responder as? NSTextView,
+               textView.isEditable, textView.undoManager?.canUndo == true {
+                return true
+            }
+            if let textField = responder as? NSTextField, textField.isEditable,
+               textField.currentEditor()?.undoManager?.canUndo == true || textField.undoManager?.canUndo == true {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True while a SwiftUI TextField (or similar) is actively editing.
     /// SwiftUI uses `NSTextView` as the field editor when a TextField is focused.
     private func isTextFieldEditing() -> Bool {
@@ -514,8 +559,12 @@ final class PanelController {
         return fr is NSTextView
     }
 
-    /// Esc cascade per spec §06: clear search → clear filters → hide panel.
+    /// Esc cancels a pending merge, then clears search and filters before hiding the panel.
     private func handleCancel() {
+        if viewModel.mergeSourceID != nil {
+            viewModel.cancelPendingMerge()
+            return
+        }
         if !viewModel.searchInput.isEmpty {
             viewModel.searchInput = ""
             viewModel.refresh()
@@ -633,12 +682,8 @@ private struct PanelContentView: View {
                 }
             }
         }
-        // 主面板焦点变化时联动放大预览窗口（仅在窗口已打开时生效）。
-        // updateIfOpen 内部判断窗口可见性，关掉的窗口不会自己又被拉起来。
-        .onChange(of: viewModel.focusedClip?.id) { _, _ in
-            if let clip = viewModel.focusedClip {
-                ExpandedPreviewWindowController.shared.updateIfOpen(clip: clip)
-            }
+        .background {
+            ExpandedPreviewSelectionObserver(viewModel: viewModel)
         }
     }
 
@@ -713,17 +758,11 @@ private struct PanelContentView: View {
                 if viewModel.detailPaneVisible {
                     detailSeparator
                         .transition(.opacity)
-                    DetailPane(
-                        clip: viewModel.focusedClip,
+                    FocusedDetailPane(
+                        viewModel: viewModel,
                         onPaste: onPaste,
                         onPastePath: onPastePath,
-                        onTogglePin: { viewModel.toggleFocusedPin() },
-                        onUpdateNote: { viewModel.updateFocusedNote($0) },
-                        onNoteEditingChanged: onNoteEditingChanged,
-                        onExpand: {
-                            guard let clip = viewModel.focusedClip else { return }
-                            ExpandedPreviewWindowController.shared.show(clip: clip)
-                        }
+                        onNoteEditingChanged: onNoteEditingChanged
                     )
                     .frame(width: detailWidth(for: layout))
                     // move + opacity + 轻微缩放：关闭时整面板向右滑出 + 透明
@@ -804,6 +843,47 @@ private struct PanelContentView: View {
     }
 }
 
+// 焦点订阅留在详情子视图，切换条目时无需重算主面板的装饰和搜索栏。
+private struct FocusedDetailPane: View {
+    let viewModel: ClipsViewModel
+    let onPaste: () -> Void
+    let onPastePath: () -> Void
+    let onNoteEditingChanged: (Bool) -> Void
+
+    var body: some View {
+        DetailPane(
+            clip: viewModel.focusedClip,
+            onPaste: onPaste,
+            onPastePath: onPastePath,
+            onTogglePin: { viewModel.toggleFocusedPin() },
+            onUpdateNote: { viewModel.updateFocusedNote($0) },
+            onNoteEditingChanged: onNoteEditingChanged,
+            onExpand: {
+                guard let clip = viewModel.focusedClip else { return }
+                ExpandedPreviewWindowController.shared.show(clip: clip)
+            },
+            collection: viewModel
+        )
+    }
+}
+
+// 独立于右侧详情挂载，收起详情后仍联动已打开的放大预览窗口。
+private struct ExpandedPreviewSelectionObserver: View {
+    let viewModel: ClipsViewModel
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: viewModel.focusedClip) { _, clip in
+                if let clip {
+                    ExpandedPreviewWindowController.shared.updateIfOpen(clip: clip)
+                }
+            }
+    }
+}
+
 private struct VerticalDashedLine: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -822,21 +902,54 @@ private struct PanelFooter: View {
     var body: some View {
         let text = SettingsText(language: settings.language)
         HStack(spacing: 12) {
-            focusedMeta
-            Spacer(minLength: 8)
-            if viewModel.queueMode {
-                Text(text.hintQueueMode)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(settings.flavor == .splat ? splatInk : .orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(settings.flavor == .splat ? splatYellow : Color.orange.opacity(0.18)))
+            Group {
+                if let message = viewModel.collectionMessage {
+                    Text(message).lineLimit(1)
+                } else { focusedMeta }
             }
-            KeyHint(keys: ["↑", "↓"], label: text.hintNavigate)
-            KeyHint(keys: ["↵"], label: text.hintPaste)
-            KeyHint(keys: ["Space"], label: viewModel.detailPaneVisible ? text.hintCloseDetail : text.hintPreview)
-            KeyHint(keys: ["⌘", "D"], label: text.hintPin)
-            KeyHint(keys: ["Esc"], label: text.hintClose)
+                .frame(maxWidth: 260, alignment: .leading)
+                .layoutPriority(-1)
+            Spacer(minLength: 8)
+            if viewModel.isMergingClips {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(settings.language.pick(zh: "正在更新收藏…", en: "Updating pinned clips…"))
+                if viewModel.canUndoMerge {
+                    undoMergeButton
+                }
+            } else if viewModel.mergeSourceID != nil {
+                Text(settings.language.pick(zh: "选择另一条收藏作为目标", en: "Choose another pinned clip"))
+                    .lineLimit(1)
+                KeyHint(keys: ["↑", "↓"], label: text.hintNavigate)
+                KeyHint(keys: ["⌘", "⇧", "M"], label: settings.language.pick(zh: "合并", en: "Merge"))
+                KeyHint(keys: ["Esc"], label: settings.language.pick(zh: "取消合并", en: "Cancel merge"))
+            } else {
+                if viewModel.queueMode {
+                    Text(text.hintQueueMode)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(settings.flavor == .splat ? splatInk : .orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(settings.flavor == .splat ? splatYellow : Color.orange.opacity(0.18)))
+                }
+                if viewModel.canReorderFavorites {
+                    KeyHint(keys: ["⌥", "↑↓"], label: settings.language.pick(zh: "排序", en: "Reorder"))
+                } else { KeyHint(keys: ["↑", "↓"], label: text.hintNavigate) }
+                if viewModel.canSplitFocused {
+                    KeyHint(keys: ["⌘", "⇧", "U"], label: settings.language.pick(zh: "拆分", en: "Split"))
+                } else { KeyHint(keys: ["↵"], label: text.hintPaste) }
+                if viewModel.canStartMerge {
+                    KeyHint(keys: ["⌘", "⇧", "M"], label: settings.language.pick(zh: "合并", en: "Merge"))
+                } else {
+                    KeyHint(keys: ["Space"], label: viewModel.detailPaneVisible ? text.hintCloseDetail : text.hintPreview)
+                }
+                if viewModel.canUndoMerge {
+                    undoMergeButton
+                } else {
+                    KeyHint(keys: ["⌘", "D"], label: text.hintPin)
+                }
+                KeyHint(keys: ["Esc"], label: text.hintClose)
+            }
         }
         .font(.system(size: 11, weight: .medium))
         .foregroundStyle(settings.flavor == .splat ? splatCream : Color.secondary)
@@ -851,6 +964,29 @@ private struct PanelFooter: View {
                 .fill(settings.flavor == .splat ? Color.clear : footerHairline)
                 .frame(height: 0.5)
         }
+        .alert(
+            settings.language.pick(zh: "未能完成收藏操作", en: "Collection operation failed"),
+            isPresented: Binding(
+                get: { viewModel.mergeError != nil },
+                set: { if !$0 { viewModel.mergeError = nil } }
+            )
+        ) {
+            Button(settings.language.pick(zh: "好", en: "OK"), role: .cancel) {
+                viewModel.mergeError = nil
+            }
+        } message: {
+            Text(viewModel.mergeError ?? "")
+        }
+    }
+
+    private var undoMergeButton: some View {
+        Button {
+            viewModel.undoLastMerge()
+        } label: {
+            KeyHint(keys: ["⌘", "Z"], label: settings.language.pick(zh: "撤销", en: "Undo"))
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isMergingClips)
     }
 
     @ViewBuilder
