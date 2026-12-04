@@ -998,6 +998,7 @@ private final class FakeHotkeyRegistrationDriver: HotkeyRegistrationDriver {
     var registerStatuses: [GlobalHotkeyAction: [OSStatus]] = [:]
     var reinstallEventHandlerStatuses: [OSStatus] = []
 
+    private(set) var registeredBindings: [GlobalHotkeyAction: HotkeyBinding] = [:]
     private(set) var registeredActionHistory: [GlobalHotkeyAction] = []
     private(set) var unregisterAllCount = 0
     private(set) var reinstallEventHandlerCount = 0
@@ -1013,9 +1014,11 @@ private final class FakeHotkeyRegistrationDriver: HotkeyRegistrationDriver {
 
     func register(
         action: GlobalHotkeyAction,
+        binding: HotkeyBinding,
         keyDownHandler: @escaping @MainActor (GlobalHotkeyAction) -> Void
     ) -> OSStatus {
         registeredActionHistory.append(action)
+        registeredBindings[action] = binding
         self.keyDownHandler = keyDownHandler
 
         var statuses = registerStatuses[action] ?? []
@@ -1040,5 +1043,125 @@ private final class FakeHotkeyRegistrationDriver: HotkeyRegistrationDriver {
     func fireKeyDown(_ action: GlobalHotkeyAction) {
         guard registeredActions.contains(action) else { return }
         keyDownHandler?(action)
+    }
+}
+
+final class PasteValidationTests: XCTestCase {
+    func testOnlyUnchangedTargetWindowAndClipboardCanReceivePaste() {
+        func check(request: Bool = true, alive: Bool = true, pid: pid_t? = 42,
+                   window: Bool = true, count: Int = 10, trusted: Bool = true) -> Bool {
+            PasteValidation.maySend(currentRequest: request, targetAlive: alive, targetPID: 42,
+                frontmostPID: pid, sameWindow: window, expectedChangeCount: 10,
+                actualChangeCount: count, trusted: trusted)
+        }
+        XCTAssertTrue(check())
+        XCTAssertFalse(check(request: false)) // Rapid second paste supersedes first.
+        XCTAssertFalse(check(alive: false))
+        XCTAssertFalse(check(pid: 43))
+        XCTAssertFalse(check(pid: nil))
+        XCTAssertFalse(check(window: false)) // Same app, different document.
+        XCTAssertFalse(check(count: 11))
+        XCTAssertFalse(check(trusted: false))
+    }
+}
+
+@MainActor
+final class CustomHotkeyTests: XCTestCase {
+    func testCustomBindingSurvivesWakeAndRestore() throws {
+        let name = "magpie.hotkey.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let driver = FakeHotkeyRegistrationDriver()
+        let center = HotkeyCenter(driver: driver, deferredRepairDelay: nil, defaults: defaults)
+        let custom = HotkeyBinding(keyCode: 35, modifiers: UInt32(cmdKey | shiftKey))
+        XCTAssertTrue(center.setBinding(custom, for: .togglePanel))
+        center.recover(after: .willSleep)
+        center.recover(after: .didWake)
+        center.recover(after: .activeSpaceDidChange)
+        XCTAssertEqual(driver.registeredBindings[.togglePanel], custom)
+        let restored = HotkeyCenter(driver: FakeHotkeyRegistrationDriver(), deferredRepairDelay: nil, defaults: defaults)
+        XCTAssertEqual(restored.binding(for: .togglePanel), custom)
+    }
+
+    func testDuplicateAndSystemConflictRollBack() throws {
+        let name = "magpie.hotkey.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let driver = FakeHotkeyRegistrationDriver()
+        let center = HotkeyCenter(driver: driver, deferredRepairDelay: nil, defaults: defaults)
+        let original = center.binding(for: .togglePanel)
+        XCTAssertFalse(center.setBinding(center.binding(for: .captureScreenshot), for: .togglePanel))
+        XCTAssertFalse(center.setBinding(.init(keyCode: 35, modifiers: 0), for: .togglePanel))
+        driver.registerStatuses[.togglePanel] = [OSStatus(eventHotKeyExistsErr), noErr]
+        XCTAssertFalse(center.setBinding(.init(keyCode: 35, modifiers: UInt32(cmdKey | shiftKey)), for: .togglePanel))
+        XCTAssertEqual(center.binding(for: .togglePanel), original)
+        XCTAssertTrue(center.diagnosticsSnapshot.registered)
+        XCTAssertNil(defaults.data(forKey: "magpie.hotkey.1"))
+    }
+}
+
+final class PasteFeedbackPolicyTests: XCTestCase {
+    func testChangedClipboardNeverSuggestsPastingOldRecordAndCancellationIsSilent() {
+        let reason = PasteValidation.failure(currentRequest: true, targetAlive: false, targetPID: 1,
+            frontmostPID: 2, sameWindow: false, expectedChangeCount: 1, actualChangeCount: 2, trusted: false)
+        XCTAssertEqual(reason, .clipboardChanged)
+        XCTAssertFalse(PasteFailure.clipboardChanged.message(language: .en)!.contains("⌘V"))
+        XCTAssertFalse(PasteFailure.writeFailed.message(language: .en)!.contains("⌘V"))
+        XCTAssertNil(PasteFailure.superseded.message(language: .en))
+        XCTAssertEqual(PasteValidation.failure(currentRequest: false, targetAlive: false, targetPID: 1,
+            frontmostPID: 2, sameWindow: false, expectedChangeCount: 1, actualChangeCount: 2, trusted: false), .superseded)
+    }
+
+    func testEveryVisibleFailureHasChineseAndEnglishRecoveryText() {
+        for failure in PasteFailure.allCases where failure != .superseded {
+            XCTAssertFalse(failure.message(language: .zhHans)!.isEmpty)
+            XCTAssertFalse(failure.message(language: .en)!.isEmpty)
+        }
+        XCTAssertEqual(PasteValidation.failure(currentRequest: true, targetAlive: true, targetPID: 1,
+            frontmostPID: 1, sameWindow: true, expectedChangeCount: 1, actualChangeCount: 1, trusted: false), .permissionDenied)
+    }
+
+    func testGettingStartedCompletionPersistsWithoutTouchingOtherPreferences() throws {
+        let name = "magpie.onboarding.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set(true, forKey: "magpie.settings.useTouchID")
+        let preferences = GettingStartedPreferences(defaults: defaults)
+        XCTAssertTrue(preferences.needsPresentation)
+        preferences.complete()
+        XCTAssertFalse(GettingStartedPreferences(defaults: defaults).needsPresentation)
+        XCTAssertTrue(defaults.bool(forKey: "magpie.settings.useTouchID"))
+    }
+}
+
+@MainActor
+final class RecordingSettingsPolicyTests: XCTestCase {
+    func testIgnoredAppsAndHeuristicsInvalidatePolicySynchronously() throws {
+        let name = "magpie.recording.settings.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = SettingsStore(defaults: defaults, loginItemController: FakeLoginItemController(status: .notRegistered))
+        var changes = 0
+        store.onRecordingPolicyChange = { changes += 1 }
+        store.ignoredApps.append("com.example.Editor")
+        XCTAssertEqual(changes, 1)
+        store.skipSecretLooking.toggle()
+        XCTAssertEqual(changes, 2)
+        store.ignoredApps.removeAll()
+        XCTAssertEqual(changes, 3)
+    }
+}
+
+@MainActor
+final class PasteNoticeWindowTests: XCTestCase {
+    func testNoticeDoesNotChangeKeyWindowOrActivateApplication() {
+        let keyWindow = NSApp.keyWindow
+        let active = NSApp.isActive
+        defer { PasteFeedback.dismiss() }
+        PasteFeedback.show(.windowChanged)
+        XCTAssertTrue(NSApp.keyWindow === keyWindow)
+        XCTAssertEqual(NSApp.isActive, active)
+        PasteFeedback.dismiss()
+        XCTAssertTrue(NSApp.keyWindow === keyWindow)
     }
 }

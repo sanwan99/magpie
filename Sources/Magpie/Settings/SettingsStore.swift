@@ -85,6 +85,7 @@ final class SettingsStore {
     private let defaults: UserDefaults
     private let loginItemController: LoginItemControlling
     private var isSyncingLaunchAtLogin = false
+    @ObservationIgnored var onRecordingPolicyChange: (() -> Void)?
 
     // MARK: - Language
 
@@ -169,19 +170,23 @@ final class SettingsStore {
     var ignoredApps: [String] = [] {
         didSet {
             defaults.set(ignoredApps, forKey: Keys.ignoredApps)
+            onRecordingPolicyChange?()
         }
     }
 
     // MARK: - Privacy (v0.3-c)
 
-    /// Require Touch ID on first panel show after launch.
+    /// Require system authentication each time the hidden panel is opened.
     var useTouchID: Bool = false {
         didSet { defaults.set(useTouchID, forKey: Keys.touchID) }
     }
 
     /// Filter out clips that look like API keys / tokens / passwords.
     var skipSecretLooking: Bool = true {
-        didSet { defaults.set(skipSecretLooking, forKey: Keys.skipSecret) }
+        didSet {
+            defaults.set(skipSecretLooking, forKey: Keys.skipSecret)
+            onRecordingPolicyChange?()
+        }
     }
 
     // MARK: - Init / restore
@@ -445,41 +450,41 @@ struct SettingsText {
     var clear: String { language.pick(zh: "清空", en: "Clear") }
     var clearAllClipsMessage: String {
         language.pick(
-            zh: "这会永久删除所有剪切板记录（包括已固定和未固定）以及本地图片缓存。此操作无法撤销。",
-            en: "This permanently deletes all clips (pinned and unpinned) and the on-disk image cache. Cannot be undone."
+            zh: "删除所有历史记录（包括置顶）、搜索索引及管理的图片缓存。保留 Snippets 和设置；不会清除系统剪贴板或备份。这是逻辑删除，并非磁盘安全擦除。",
+            en: "Deletes history, pins, search index and managed images. Keeps snippets and settings; does not clear the system clipboard or backups. This is logical deletion, not secure erasure."
         )
     }
 
     var authentication: String { language.pick(zh: "认证", en: "Authentication") }
-    var requireTouchID: String { language.pick(zh: "需要 Touch ID 解锁", en: "Require Touch ID to unlock") }
+    var requireTouchID: String { language.pick(zh: "需要系统认证解锁", en: "Require authentication to unlock") }
     var touchIDNote: String {
         language.pick(
-            zh: "启用后，每次启动 App 后首次呼出面板时，Magpie 会要求 Touch ID。解锁后本次会话内保持可用。",
-            en: "When enabled, Magpie prompts for Touch ID the first time you summon the panel after launching the app. Once unlocked, stays unlocked for the session."
+            zh: "启用后，每次重新打开面板都需 Touch ID 或系统账户密码。隐藏面板、锁屏、休眠或切换用户后重新锁定；这不加密本地数据。",
+            en: "Each panel opening requires Touch ID or your macOS account password. Hiding, locking, sleeping or switching users relocks it. This does not encrypt stored data."
         )
     }
     var filters: String { language.pick(zh: "过滤", en: "Filters") }
     var skipSecret: String { language.pick(zh: "跳过疑似密钥内容（API key、token、OTP）", en: "Skip secret-looking content (API keys, tokens, OTP)") }
     var skipSecretNote: String {
         language.pick(
-            zh: "会识别形如 `api_key=...`、`Bearer ...`、GitHub token、AWS access key、JWT 和 6 位 OTP 的内容，并避免存储。",
-            en: "Detects strings shaped like `api_key=...`, `Bearer ...`, GitHub tokens, AWS access keys, JWTs, and 6-digit OTP codes — they will not be stored."
+            zh: "始终尊重 Concealed / Transient 隐私标记。可选启发式过滤尝试识别 API key、Token、JWT 和验证码；可能漏判或误判，不能识别图片里的秘密。",
+            en: "Concealed / Transient markers are always respected. Optional heuristics detect common credentials and contextual OTPs, with false positives and false negatives. Images are not secret-scanned."
         )
     }
     var encryption: String { language.pick(zh: "加密", en: "Encryption") }
     var encryptLocalStore: String { language.pick(zh: "加密本地数据库", en: "Encrypt local store") }
     var encryptionNote: String {
         language.pick(
-            zh: "SQLCipher 集成会在 v1.0 加入。在此之前，数据库位于 `~/Library/Application Support/Magpie/clips.sqlite`，并使用 macOS 当前用户权限保护。",
-            en: "SQLCipher integration coming in v1.0. Until then, the database lives in `~/Library/Application Support/Magpie/clips.sqlite` with macOS user-only file permissions."
+            zh: "当前数据库未加密，位于 ~/Library/Application Support/Magpie/clips.sqlite。同一账户下有权限的进程可能读取；隐私锁不能代替加密。",
+            en: "The database is not encrypted and lives at ~/Library/Application Support/Magpie/clips.sqlite. Authorized processes running as you may read it; the panel lock is not encryption."
         )
     }
     var analytics: String { language.pick(zh: "分析", en: "Analytics") }
     var sendAnalytics: String { language.pick(zh: "发送分析数据", en: "Send analytics") }
     var analyticsNote: String {
         language.pick(
-            zh: "Magpie 按本地优先设计，不会联网上传数据。这个开关永远不会启用。",
-            en: "Magpie is local-only by design. This will never be enabled."
+            zh: "当前应用未实现遥测或云同步。系统翻译可能下载语言包；分享和打开链接由相应系统服务或应用处理。",
+            en: "The app currently has no telemetry or cloud sync. System translation may download language packs; sharing and links use their respective services or apps."
         )
     }
 

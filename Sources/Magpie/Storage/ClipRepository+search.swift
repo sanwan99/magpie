@@ -36,6 +36,7 @@ extension ClipRepository {
     }
 
     private func fetchClips(_ query: SearchQuery, limit: Int, in db: GRDB.Database) throws -> [ClipRecord] {
+        let limit = max(0, min(limit, 1000))
         if query.isEmpty {
             return try ClipRecord.order(Column("created_at").desc).limit(limit).fetchAll(db)
         }
@@ -105,12 +106,11 @@ extension ClipRepository {
         }
 
         // tags: stored as JSON array string (e.g. '["react","hook"]').
-        // v0.1 always inserts '[]'; the LIKE filter is harmless until tag editing
-        // lands in v0.3. Implemented now so the parser/UI can carry tag tokens
-        // without dropping them on the floor.
+        // New captures have no tags. Preserve matching for existing/imported
+        // tags; the current UI does not provide a tag editor.
         for tag in query.tags {
-            wheres.append("clips.tags LIKE ?")
-            args.append("%\"\(tag)\"%")
+            wheres.append("clips.tags LIKE ? ESCAPE '\\'")
+            args.append(likePattern(for: "\"\(tag)\""))
         }
 
         if !wheres.isEmpty {

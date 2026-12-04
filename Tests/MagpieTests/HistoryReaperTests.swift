@@ -40,12 +40,17 @@ final class HistoryReaperTests: XCTestCase {
                 INSERT INTO clips (id, type, app, created_at, pinned, tags, title, payload)
                 VALUES (?, ?, NULL, ?, ?, '[]', NULL, ?);
             """, arguments: [id, type, createdAt.timeIntervalSince1970, pinned ? 1 : 0, payload])
+            try dbConn.execute(sql: "INSERT INTO clips_fts(clip_id,title,body,tags) VALUES(?,'retention','synthetic searchable text','')", arguments: [id])
+            try dbConn.execute(sql: "UPDATE clips SET fts_rowid = ? WHERE id = ?", arguments: [dbConn.lastInsertedRowID, id])
         }
         return id
     }
 
     private func clipCount(pinnedOnly: Bool? = nil) throws -> Int {
         try db.dbQueue.read { dbConn in
+            let rows = try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM clips")
+            let indexed = try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM clips_fts")
+            XCTAssertEqual(rows, indexed, "Retention must remove the searchable copy transactionally")
             switch pinnedOnly {
             case .some(true):
                 return try Int.fetchOne(dbConn, sql: "SELECT COUNT(*) FROM clips WHERE pinned = 1") ?? 0
@@ -121,7 +126,7 @@ final class HistoryReaperTests: XCTestCase {
         try insertClip(createdAt: Date(), pinned: false)
 
         try withSettings(keepHistoryDays: 0) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
 
         XCTAssertEqual(try clipCount(), 2, "keepHistoryDays=0 means forever — nothing deleted")
@@ -134,7 +139,7 @@ final class HistoryReaperTests: XCTestCase {
         try insertClip(createdAt: now,                                  pinned: false)  // fresh
 
         try withSettings(keepHistoryDays: 30) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
 
         // 40-day-old should be gone; 20-day and fresh should remain.
@@ -147,7 +152,7 @@ final class HistoryReaperTests: XCTestCase {
         try insertClip(createdAt: oldDate, pinned: false)
 
         try withSettings(keepHistoryDays: 7) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
 
         XCTAssertEqual(try clipCount(pinnedOnly: true), 1, "Pinned clip survives")
@@ -161,7 +166,7 @@ final class HistoryReaperTests: XCTestCase {
             try insertClip(createdAt: Date(), pinned: false)
         }
         try withSettings(maxItems: 0) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
         XCTAssertEqual(try clipCount(), 10)
     }
@@ -178,7 +183,7 @@ final class HistoryReaperTests: XCTestCase {
         }
 
         try withSettings(maxItems: 3) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
 
         // Should keep the 3 newest (clip2/3/4).
@@ -203,7 +208,7 @@ final class HistoryReaperTests: XCTestCase {
 
         // Allow only 2 unpinned. Pins always preserved.
         try withSettings(maxItems: 2) {
-            HistoryReaper(database: db).reapNow()
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
         }
 
         XCTAssertEqual(try clipCount(pinnedOnly: true), 2, "Both pinned survive")
@@ -220,7 +225,7 @@ final class HistoryReaperTests: XCTestCase {
         try insertImageClip(id: "existing", path: existingImage.path)
         try insertImageClip(id: "missing", path: missingImage.path)
 
-        HistoryReaper(database: db).reapNow()
+        HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
 
         let surviving = try db.dbQueue.read { dbConn in
             try String.fetchAll(dbConn, sql: "SELECT id FROM clips ORDER BY id")
@@ -228,6 +233,40 @@ final class HistoryReaperTests: XCTestCase {
         XCTAssertEqual(surviving, ["existing"])
         XCTAssertEqual(try ftsCount(clipID: "existing"), 1)
         XCTAssertEqual(try ftsCount(clipID: "missing"), 0)
+    }
+
+    func testRetentionKeepsImageStillReferencedByPinnedRow() throws {
+        let image = imageDirectoryURL.appendingPathComponent("shared.png")
+        try Data([1]).write(to: image)
+        try insertImageClip(id: "old", path: image.path, createdAt: Date().addingTimeInterval(-40 * 86400))
+        try insertImageClip(id: "pin", path: image.path, pinned: true)
+        try withSettings(keepHistoryDays: 7) {
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
+        }
+        XCTAssertEqual(try clipCount(), 1)
+        XCTAssertEqual(try ftsCount(clipID: "old"), 0)
+        XCTAssertEqual(try ftsCount(clipID: "pin"), 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: image.path))
+    }
+
+    func testRetentionKeepsSharedImageAcrossDirectoryAliases() throws {
+        let image = imageDirectoryURL.appendingPathComponent("shared-via-alias.png")
+        try Data([7]).write(to: image)
+        let alias = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: imageDirectoryURL)
+        defer { try? FileManager.default.removeItem(at: alias) }
+        let referencedAlias = alias.appendingPathComponent(image.lastPathComponent)
+        try insertImageClip(id: "old", path: image.path,
+                            createdAt: Date().addingTimeInterval(-40 * 86400))
+        try insertImageClip(id: "pin", path: referencedAlias.path, pinned: true)
+        try withSettings(keepHistoryDays: 7) {
+            HistoryReaper(database: db, imageDirectoryURL: imageDirectoryURL).reapNow()
+        }
+        XCTAssertEqual(try clipCount(), 1)
+        XCTAssertEqual(try ftsCount(clipID: "old"), 0)
+        XCTAssertEqual(try ftsCount(clipID: "pin"), 1)
+        XCTAssertEqual(try Data(contentsOf: image), Data([7]))
+        XCTAssertEqual(try Data(contentsOf: referencedAlias), Data([7]))
     }
 
     // MARK: - clearAll
@@ -243,5 +282,120 @@ final class HistoryReaperTests: XCTestCase {
 
         XCTAssertEqual(try clipCount(), 0, "clearAll deletes pinned + unpinned")
         XCTAssertFalse(FileManager.default.fileExists(atPath: cachedImage.path))
+    }
+}
+
+final class StorageMigrationTests: XCTestCase {
+    func testLegacyUpgradePreservesDataRepairsFTSAndIsRepeatable() throws {
+        let queue = try DatabaseQueue()
+        try Magpie.Database.migrate(queue, upTo: "v3_clip_notes")
+        try queue.write { db in
+            let payload = try JSONEncoder().encode(TextPayload(body: "legacy searchable body"))
+            for id in ["indexed", "missing-index"] {
+                try db.execute(sql: "INSERT INTO clips(id,type,created_at,pinned,tags,title,payload,note) VALUES(?,'text',1,1,'[\"tag\"]','title',?,'kept note')", arguments: [id, payload])
+            }
+            try db.execute(sql: "INSERT INTO clips_fts(clip_id,title,body,tags) VALUES('indexed','title','legacy searchable body','tag'),('orphan','old','deleted secret','')")
+            try db.execute(sql: "INSERT INTO snippets(id,shortcut,title,body,created_at,updated_at) VALUES('s',';s','kept','template',1,1)")
+        }
+        let db = try Magpie.Database(dbQueue: queue)
+        try Magpie.Database.migrate(queue)
+        XCTAssertEqual(try ClipRepository(database: db).count(), 2)
+        let records = try ClipRepository(database: db).search(SearchQueryParser.parse("legacy"))
+        XCTAssertEqual(records.count, 2)
+        XCTAssertTrue(records.allSatisfy { $0.pinned && $0.note == "kept note" && $0.tags == "[\"tag\"]" })
+        try queue.write { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH 'secret'"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM snippets"), 1)
+            try db.execute(sql: "DELETE FROM clips WHERE id = 'indexed'")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clips_fts"), 1)
+            try db.execute(sql: "DELETE FROM clips")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM clips_fts"), 0)
+        }
+    }
+
+    func testAllShippedSchemasUpgradeOnDiskAndReopen() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let payload = try JSONEncoder().encode(TextPayload(body: "persisted synthetic history"))
+        for version in ["v1_initial", "v2_snippets", "v3_clip_notes"] {
+            let path = directory.appendingPathComponent(version + ".sqlite").path
+            do {
+                let queue = try DatabaseQueue(path: path)
+                try Magpie.Database.migrate(queue, upTo: version)
+                try queue.write { connection in
+                    try connection.execute(sql: "INSERT INTO clips(id,type,created_at,pinned,tags,title,payload) VALUES('old','text',1,1,'[]','persisted',?)", arguments: [payload])
+                    try connection.execute(sql: "INSERT INTO clips_fts(clip_id,title,body,tags) VALUES('old','persisted','persisted synthetic history','')")
+                    if version != "v1_initial" {
+                        try connection.execute(sql: "INSERT INTO snippets VALUES('s',';s','snippet','synthetic body',1,1)")
+                    }
+                    if version == "v3_clip_notes" {
+                        try connection.execute(sql: "UPDATE clips SET note='old note'")
+                    }
+                }
+            }
+            for _ in 0..<2 {
+                let queue = try DatabaseQueue(path: path)
+                let database = try Magpie.Database(dbQueue: queue)
+                let record = try XCTUnwrap(ClipRepository(database: database).recent().first)
+                XCTAssertEqual(record.payload, payload)
+                XCTAssertTrue(record.pinned)
+                XCTAssertEqual(record.note, version == "v3_clip_notes" ? "old note" : "")
+                XCTAssertEqual(try ClipRepository(database: database).search(SearchQueryParser.parse("persisted")).count, 1)
+                try queue.read { connection in
+                    XCTAssertEqual(try String.fetchOne(connection, sql: "SELECT payload_hash FROM clips"), ClipRepository.payloadHash(payload))
+                    XCTAssertEqual(try Int.fetchOne(connection, sql: "SELECT COUNT(*) FROM snippets"), version == "v1_initial" ? 0 : 1)
+                }
+            }
+        }
+    }
+
+    func testFailedTransactionKeepsClipAndIndex() throws {
+        let db = Magpie.Database.makeInMemoryForTests()
+        try ClipRepository(database: db).insert(XCTUnwrap(ClipDetector.detectFromString("rollback", app: nil)))
+        enum Expected: Error { case rollback }
+        XCTAssertThrowsError(try db.dbQueue.write { connection in
+            try connection.execute(sql: "DELETE FROM clips")
+            throw Expected.rollback
+        })
+        XCTAssertEqual(try ClipRepository(database: db).count(), 1)
+        XCTAssertEqual(try ClipRepository(database: db).search(SearchQueryParser.parse("rollback")).count, 1)
+    }
+
+    func testOrphanCleanupPreservesReferencesThroughDirectoryAliases() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let managed = root.appendingPathComponent("images", isDirectory: true)
+        try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let alias = root.appendingPathComponent("images-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: managed)
+        let kept = managed.appendingPathComponent("kept.png")
+        let orphan = managed.appendingPathComponent("orphan.png")
+        try Data([1]).write(to: kept)
+        try Data([2]).write(to: orphan)
+        try ImageStorage.removeOrphans(keeping: [alias.appendingPathComponent("kept.png").path], in: managed)
+        XCTAssertEqual(try Data(contentsOf: kept), Data([1]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    func testImageCleanupRejectsOutsideFilesSymlinksAndDirectories() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let managed = root.appendingPathComponent("images")
+        try FileManager.default.createDirectory(at: managed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside.png")
+        try Data([1]).write(to: outside)
+        let link = managed.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let directory = managed.appendingPathComponent("folder.png")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let owned = managed.appendingPathComponent("owned.png")
+        try Data([2]).write(to: owned)
+        XCTAssertFalse(ImageStorage.removeManagedFile(at: outside.path, in: managed))
+        XCTAssertFalse(ImageStorage.removeManagedFile(at: link.path, in: managed))
+        XCTAssertFalse(ImageStorage.removeManagedFile(at: directory.path, in: managed))
+        try ImageStorage.removeOrphans(keeping: [], in: managed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: owned.path))
     }
 }

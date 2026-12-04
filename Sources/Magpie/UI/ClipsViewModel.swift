@@ -341,7 +341,7 @@ final class ClipsViewModel {
             } catch is CancellationError {
                 return
             } catch {
-                NSLog("[ui] refresh failed: %@", "\(error)")
+                DiagnosticLog.failure("ui.refresh", error: error)
             }
         }
     }
@@ -365,6 +365,7 @@ final class ClipsViewModel {
 
     private func scheduleDebouncedApply() {
         debounceTask?.cancel()
+        refreshTask?.cancel() // Do not publish old results during the debounce window.
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: self?.debounceInterval ?? .milliseconds(100))
             guard !Task.isCancelled, let self else { return }
@@ -406,7 +407,7 @@ final class ClipsViewModel {
             case .success:
                 self.refresh(preferredFocusID: targetId, preserveFocus: true)
             case .failure(let error):
-                NSLog("[ui] togglePin failed: %@", "\(error)")
+                DiagnosticLog.failure("ui.togglePin", error: error)
             }
         }
     }
@@ -428,7 +429,7 @@ final class ClipsViewModel {
             case .success:
                 self.refresh(preferredFocusID: targetId, preserveFocus: true)
             case .failure(let error):
-                NSLog("[ui] updateNote failed: %@", "\(error)")
+                DiagnosticLog.failure("ui.updateNote", error: error)
             }
         }
     }
@@ -564,7 +565,7 @@ final class ClipsViewModel {
                 self.detailPaneVisible = true
                 self.refresh(preferredFocusID: change.focusID, preserveFocus: true)
             case .failure(let error):
-                NSLog("[ui] collection change failed: %@", "\(error)")
+                DiagnosticLog.failure("ui.collectionChange", error: error)
                 self.mergeError = self.localized("操作未完成。条目可能已改变，请刷新后重试。", "Could not complete the operation. Refresh the changed clips and try again.")
                 self.refresh()
             }

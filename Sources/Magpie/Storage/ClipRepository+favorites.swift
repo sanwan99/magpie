@@ -248,6 +248,8 @@ private func syncFavoriteFTS(_ record: ClipRecord, db: GRDB.Database) throws {
     try db.execute(sql: "DELETE FROM clips_fts WHERE clip_id = ?", arguments: [record.id])
     try db.execute(sql: "INSERT INTO clips_fts (clip_id, title, body, tags) VALUES (?, ?, ?, ?)",
                    arguments: [record.id, record.title ?? "", body, tags])
+    try db.execute(sql: "UPDATE clips SET fts_rowid = ?, payload_hash = ? WHERE id = ?",
+                   arguments: [db.lastInsertedRowID, ClipRepository.payloadHash(record.payload), record.id])
 }
 
 private struct FavoriteMutation {
